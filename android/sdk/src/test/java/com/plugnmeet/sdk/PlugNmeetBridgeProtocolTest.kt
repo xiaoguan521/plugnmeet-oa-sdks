@@ -1,12 +1,16 @@
 package com.plugnmeet.sdk
 
 import com.plugnmeet.sdk.bridge.BridgeProtocol
+import com.plugnmeet.sdk.service.LiveKitPublisherManager
+import com.plugnmeet.sdk.service.ScreenAudioCaptureController
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
@@ -96,5 +100,81 @@ class PlugNmeetBridgeProtocolTest {
             PlugNmeetOriginGuard.buildSessionKey("https://meet.example.com/?access_token=$tok1"),
             PlugNmeetOriginGuard.buildSessionKey("https://meet.example.com/?access_token=$tok3")
         )
+    }
+
+    @Test
+    fun normalizeLiveKitUrlStripsTrailingSlashAndRtcSuffix() {
+        assertEquals(
+            "https://meet.example.com",
+            LiveKitPublisherManager.normalizeLiveKitUrl("https://meet.example.com/")
+        )
+        assertEquals(
+            "wss://meet.example.com/livekit",
+            LiveKitPublisherManager.normalizeLiveKitUrl("wss://meet.example.com/livekit/")
+        )
+        assertEquals(
+            "wss://meet.example.com/livekit",
+            LiveKitPublisherManager.normalizeLiveKitUrl("wss://meet.example.com/livekit/rtc/")
+        )
+        assertEquals(
+            "https://meet.example.com/livekit",
+            LiveKitPublisherManager.redactUrlForLog("https://meet.example.com/livekit?access_token=secret")
+        )
+    }
+
+    @Test
+    fun screenAudioPcm16MixAndSilentOverwrite() {
+        // 1. Mix mode: mic + app audio with clamping
+        val buf = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(0, 20000)
+        buf.putShort(2, -30000)
+        buf.putShort(4, 500)
+
+        val overlayBuf = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+        overlayBuf.putShort(0, 20000)   // overflows Short.MAX_VALUE -> 32767
+        overlayBuf.putShort(2, -10000)  // underflows Short.MIN_VALUE -> -32768
+        overlayBuf.putShort(4, 700)     // 500 + 700 = 1200
+
+        ScreenAudioCaptureController.mixPcm16LittleEndian(
+            target = buf,
+            overlay = overlayBuf.array(),
+            overlayBytes = 6,
+            targetBytes = 6,
+            preserveTarget = true
+        )
+        assertEquals(Short.MAX_VALUE, buf.getShort(0))
+        assertEquals(Short.MIN_VALUE, buf.getShort(2))
+        assertEquals(1200.toShort(), buf.getShort(4))
+
+        // 2. Replace mode (mic muted): original mic noise zeroed, only app audio remains
+        val mutedBuf = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+        mutedBuf.putShort(0, 9999)
+        mutedBuf.putShort(2, 8888)
+        mutedBuf.putShort(4, 7777)
+
+        val partialOverlay = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN)
+        partialOverlay.putShort(0, 1234)
+
+        ScreenAudioCaptureController.mixPcm16LittleEndian(
+            target = mutedBuf,
+            overlay = partialOverlay.array(),
+            overlayBytes = 2,
+            targetBytes = 6,
+            preserveTarget = false
+        )
+        assertEquals(1234.toShort(), mutedBuf.getShort(0))
+        assertEquals(0.toShort(), mutedBuf.getShort(2))
+        assertEquals(0.toShort(), mutedBuf.getShort(4))
+    }
+
+    @Test
+    fun pcmRingBufferWrapsAndDropsOldestOnOverflow() {
+        val ring = ScreenAudioCaptureController.PcmRingBuffer(8)
+        ring.write(byteArrayOf(1, 2, 3, 4, 5, 6), 6)
+        ring.write(byteArrayOf(7, 8, 9, 10), 4) // overflows by 2 -> oldest [1,2] dropped
+        val out = ByteArray(8)
+        val n = ring.read(out, 8)
+        assertEquals(8, n)
+        assertEquals(listOf<Byte>(3, 4, 5, 6, 7, 8, 9, 10), out.toList())
     }
 }

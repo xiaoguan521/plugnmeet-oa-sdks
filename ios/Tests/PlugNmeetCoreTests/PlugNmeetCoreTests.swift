@@ -93,4 +93,23 @@ final class PlugNmeetCoreTests: XCTestCase {
         XCTAssertEqual(trackObj["action"] as? String, "NATIVE_TRACK_PUBLISHED")
         XCTAssertEqual((trackObj["trackState"] as? [String: Any])?["source"] as? String, "SCREENSHARE")
     }
+
+    func testNormalizeLiveKitUrl() {
+        XCTAssertEqual(
+            PlugNmeetOriginGuard.normalizeLiveKitUrl("https://meet.example.com/"),
+            "https://meet.example.com"
+        )
+        XCTAssertEqual(
+            PlugNmeetOriginGuard.normalizeLiveKitUrl("wss://meet.example.com/livekit/"),
+            "wss://meet.example.com/livekit"
+        )
+        XCTAssertEqual(
+            PlugNmeetOriginGuard.normalizeLiveKitUrl("wss://meet.example.com/livekit/rtc/"),
+            "wss://meet.example.com/livekit"
+        )
+        XCTAssertEqual(
+            PlugNmeetOriginGuard.redactUrlForLog("https://meet.example.com/livekit?access_token=secret"),
+            "https://meet.example.com/livekit"
+        )
+    }
 }

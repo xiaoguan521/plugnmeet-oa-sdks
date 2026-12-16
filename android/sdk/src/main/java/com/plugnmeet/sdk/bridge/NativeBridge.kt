@@ -7,6 +7,7 @@ import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import com.plugnmeet.sdk.service.LiveKitPublisherManager
+import com.plugnmeet.sdk.service.PlugNmeetKeepAliveService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,7 +33,9 @@ class NativeBridge(
     var onScreenShareRequest: (() -> Unit)? = null
     var onSessionTeardown: (() -> Unit)? = null
     var onCloseRequested: (() -> Unit)? = null
+    var onControlCommand: ((cmd: String) -> Unit)? = null
     var onErrorReported: ((msg: String, context: String?) -> Unit)? = null
+    var onDiagnosticLog: ((tag: String, msg: String) -> Unit)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -43,6 +46,9 @@ class NativeBridge(
 
     @JavascriptInterface
     fun postMessage(rawData: String) {
+        if (handleNativeControlCommand(rawData)) {
+            return
+        }
         val cmd = BridgeProtocol.parseIncoming(rawData) ?: return
         when (cmd) {
             is BridgeProtocol.IncomingCommand.Initialize -> handleInitialize(cmd)
@@ -67,12 +73,35 @@ class NativeBridge(
         }
     }
 
+    private fun handleNativeControlCommand(rawData: String): Boolean {
+        if (!rawData.contains("PNM_NATIVE_CONTROL")) return false
+        return try {
+            val obj = org.json.JSONObject(rawData)
+            if (obj.optString("type") != "PNM_NATIVE_CONTROL") return false
+            val cmd = obj.optString("cmd", "")
+            if (cmd.isNotEmpty()) {
+                mainHandler.post { onControlCommand?.invoke(cmd) }
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun logDiag(msg: String) {
+        Log.d(TAG, msg)
+        onDiagnosticLog?.invoke("Bridge", msg)
+    }
+
     private fun handleInitialize(cmd: BridgeProtocol.IncomingCommand.Initialize) {
         if (cmd.livekitUrl.isEmpty() || cmd.token.isEmpty()) {
             sendError("缺少媒体服务器地址或令牌", BridgeProtocol.ACTION_INITIALIZE)
             return
         }
         nativeUserId = cmd.nativeUserId
+        logDiag(
+            "INIT url=${LiveKitPublisherManager.redactUrlForLog(cmd.livekitUrl)} user=${cmd.nativeUserId} e2ee=${cmd.e2eeEnabled}"
+        )
         scope.launch {
             try {
                 val e2eeKey = if (cmd.e2eeEnabled) cmd.e2eeKey else null
@@ -85,18 +114,22 @@ class NativeBridge(
     }
 
     private fun handlePublish(source: String) {
+        logDiag("PUBLISH request: $source (roomState=${publisher.currentRoomState()})")
         when (source) {
             BridgeProtocol.SOURCE_MIC -> {
                 requestPermissionsIfNeeded(listOf(android.Manifest.permission.RECORD_AUDIO)) { granted ->
                     if (!granted) {
+                        sendTrackUnpublished(BridgeProtocol.KIND_AUDIO, BridgeProtocol.SOURCE_MIC)
                         sendError("未授予麦克风权限，无法开启语音", "Publishing MIC")
                         return@requestPermissionsIfNeeded
                     }
+                    PlugNmeetKeepAliveService.upgradeForMicrophoneIfRunning(appContext)
                     scope.launch {
                         try {
                             publisher.enableMic()
                             sendTrackPublished(BridgeProtocol.KIND_AUDIO, BridgeProtocol.SOURCE_MIC)
                         } catch (e: Exception) {
+                            sendTrackUnpublished(BridgeProtocol.KIND_AUDIO, BridgeProtocol.SOURCE_MIC)
                             sendError(e.message ?: "开启麦克风失败", "Publishing MIC")
                         }
                     }
@@ -105,6 +138,7 @@ class NativeBridge(
             BridgeProtocol.SOURCE_WEBCAM -> {
                 requestPermissionsIfNeeded(listOf(android.Manifest.permission.CAMERA)) { granted ->
                     if (!granted) {
+                        sendTrackUnpublished(BridgeProtocol.KIND_VIDEO, BridgeProtocol.SOURCE_WEBCAM)
                         sendError("未授予摄像头权限，无法开启视频", "Publishing WEBCAM")
                         return@requestPermissionsIfNeeded
                     }
@@ -113,6 +147,7 @@ class NativeBridge(
                             publisher.enableWebcam()
                             sendTrackPublished(BridgeProtocol.KIND_VIDEO, BridgeProtocol.SOURCE_WEBCAM)
                         } catch (e: Exception) {
+                            sendTrackUnpublished(BridgeProtocol.KIND_VIDEO, BridgeProtocol.SOURCE_WEBCAM)
                             sendError(e.message ?: "开启摄像头失败", "Publishing WEBCAM")
                         }
                     }
@@ -126,6 +161,7 @@ class NativeBridge(
                 if (launcher != null) {
                     mainHandler.post { launcher() }
                 } else {
+                    sendTrackUnpublished(BridgeProtocol.KIND_VIDEO, BridgeProtocol.SOURCE_SCREENSHARE)
                     sendError("当前容器未配置屏幕共享启动器", "Publishing SCREENSHARE")
                 }
             }
@@ -133,6 +169,7 @@ class NativeBridge(
     }
 
     private fun handleUnpublish(source: String) {
+        logDiag("UNPUBLISH request: $source")
         scope.launch {
             try {
                 when (source) {
@@ -156,6 +193,7 @@ class NativeBridge(
     }
 
     private fun handleMute(source: String, muted: Boolean) {
+        logDiag("MUTE request: $source muted=$muted")
         scope.launch {
             try {
                 when (source) {
@@ -175,6 +213,7 @@ class NativeBridge(
     }
 
     private fun handleTeardown() {
+        logDiag("TEARDOWN received")
         scope.launch {
             try {
                 publisher.release()
@@ -209,8 +248,15 @@ class NativeBridge(
     }
 
     fun sendError(msg: String, context: String? = null) {
-        onErrorReported?.invoke(msg, context)
-        sendRawJson(BridgeProtocol.encodeNativeError(msg, context))
+        val friendly = if (msg.contains("TimeoutCancellationException", ignoreCase = true) ||
+            msg.contains("Timed out waiting", ignoreCase = true)
+        ) {
+            "网络响应超时，请检查当前 WiFi 或移动网络后重试"
+        } else {
+            msg
+        }
+        onErrorReported?.invoke(friendly, context)
+        sendRawJson(BridgeProtocol.encodeNativeError(friendly, context))
     }
 
     private fun sendRawJson(json: String) {

@@ -80,7 +80,7 @@ options.enableBackgroundAudio = YES;
 
 1. 在 Xcode 中 `File -> New -> Target... -> Broadcast Upload Extension`（取消勾选 Include UI Extension），命名例如 `BroadcastExtension`。
 2. 同时为主 App 与 `BroadcastExtension` 添加 `App Groups` Capability，并勾选同一个 Group ID（例如 `group.com.yourcompany.oa`）。
-3. 在主 App 的 `Info.plist` 新增两项：
+3. 在主 App 的 `Info.plist` 新增两项，并在 **`BroadcastExtension` 的 `Info.plist` 中同样新增 `RTCAppGroupIdentifier`**（若扩展 Bundle ID 不是 `.broadcast` 后缀，扩展必须配置此项才能定位共享 Socket）：
    ```xml
    <key>RTCScreenSharingExtension</key>
    <string>com.yourcompany.oa.BroadcastExtension</string>

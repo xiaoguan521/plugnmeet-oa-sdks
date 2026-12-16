@@ -8,12 +8,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.PermissionRequest
@@ -23,10 +27,17 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.plugnmeet.sdk.PlugNmeetOptions
 import com.plugnmeet.sdk.PlugNmeetOriginGuard
@@ -35,14 +46,14 @@ import com.plugnmeet.sdk.bridge.BridgeProtocol
 import com.plugnmeet.sdk.bridge.NativeBridge
 import com.plugnmeet.sdk.service.LiveKitPublisherManager
 import com.plugnmeet.sdk.service.PlugNmeetKeepAliveService
+import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.Track
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Full-screen native meeting Activity hosting the PlugNmeet web UI + Hybrid LiveKit publisher.
- * Requires no Jetpack Compose dependency and works seamlessly in Java & Kotlin OA apps.
+ * Provides native audio route switching (Bluetooth/Speaker/Earpiece), front/back camera flip,
+ * and Android 10+ screen-share application audio toggle via an unobtrusive floating pill.
  */
 class PlugNmeetMeetingActivity : AppCompatActivity() {
 
@@ -67,6 +78,14 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
     private var joinUrl: String = ""
     private var currentSessionKey: String = ""
 
+    // Floating native controls pill (audio route / camera flip / screen-share app audio)
+    private lateinit var nativeControlsPill: LinearLayout
+    private lateinit var btnAudioRoute: TextView
+    private lateinit var dividerAfterAudio: View
+    private lateinit var btnFlipCamera: TextView
+    private lateinit var dividerAfterCamera: View
+    private lateinit var btnScreenAudio: TextView
+
     private val allowedOrigins = mutableSetOf<String>()
     private var explicitAllowList = false
     private var hasCompletedInitialLoad = false
@@ -76,6 +95,7 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
 
     private var pendingNativePermissionCallback: ((Boolean) -> Unit)? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingBluetoothAction: (() -> Unit)? = null
     private var isClosing = false
     private var closeProbeInFlight = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -84,6 +104,18 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> /* Notification permission is optional for keep-alive audio */ }
+
+    // Dedicated launcher for Android 12+ Bluetooth connect permission
+    private val bluetoothPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            publisher.refreshAudioDevices()
+        }
+        val action = pendingBluetoothAction
+        pendingBluetoothAction = null
+        action?.invoke()
+    }
 
     private val nativePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -114,32 +146,33 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             val projectionData = result.data!!
-            val needProjectionService =
-                options.enableBackgroundKeepAlive || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-            val readyDeferred = CompletableDeferred<Unit>()
-            if (needProjectionService) {
-                PlugNmeetKeepAliveService.onProjectionForegroundReady {
-                    readyDeferred.complete(Unit)
-                }
-                PlugNmeetKeepAliveService.start(
-                    context = this,
-                    title = options.notificationTitle,
-                    text = "正在共享屏幕，点击返回会议",
-                    withScreenProjection = true
-                )
-            } else {
-                readyDeferred.complete(Unit)
-            }
+            val notification = PlugNmeetKeepAliveService.buildScreenShareNotification(
+                context = this,
+                title = options.notificationTitle,
+                text = "正在共享屏幕，点击返回会议"
+            )
             lifecycleScope.launch {
-                // Wait for the foreground service to register MEDIA_PROJECTION (with 1.5s safety bound)
-                withTimeoutOrNull(1500L) { readyDeferred.await() }
                 try {
-                    publisher.enableScreenShare(projectionData)
+                    publisher.enableScreenShare(
+                        mediaProjectionData = projectionData,
+                        notificationId = PlugNmeetKeepAliveService.SCREEN_SHARE_NOTIFICATION_ID,
+                        notification = notification,
+                        onStop = {
+                            nativeBridge?.sendTrackUnpublished(
+                                BridgeProtocol.KIND_VIDEO,
+                                BridgeProtocol.SOURCE_SCREENSHARE
+                            )
+                        }
+                    )
                     nativeBridge?.sendTrackPublished(
                         BridgeProtocol.KIND_VIDEO,
                         BridgeProtocol.SOURCE_SCREENSHARE
                     )
                 } catch (e: Exception) {
+                    nativeBridge?.sendTrackUnpublished(
+                        BridgeProtocol.KIND_VIDEO,
+                        BridgeProtocol.SOURCE_SCREENSHARE
+                    )
                     nativeBridge?.sendError(e.message ?: "启动屏幕共享失败", "SCREENSHARE")
                 }
             }
@@ -164,6 +197,13 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
 
         currentSessionKey = PlugNmeetOriginGuard.buildSessionKey(joinUrl)
         initAllowedOrigins()
+
+        // Android 15 enforces Edge-to-Edge; explicitly configure dark system bars and let container consume insets.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
 
         if (options.keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -224,6 +264,157 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
         }
     }
 
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
+    private fun buildNativeControlsOverlay(): LinearLayout {
+        val pillBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#D91E222A"))
+            cornerRadius = dp(18).toFloat()
+            setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+        }
+
+        fun makeActionText(initialText: String): TextView = TextView(this).apply {
+            text = initialText
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+        }
+
+        fun makeDivider(): View = View(this).apply {
+            setBackgroundColor(Color.parseColor("#33FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(dp(1), dp(14)).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            visibility = View.GONE
+        }
+
+        btnAudioRoute = makeActionText("扬声器 ▾").apply {
+            setOnClickListener { onAudioRouteButtonClicked() }
+        }
+        dividerAfterAudio = makeDivider()
+        btnFlipCamera = makeActionText("翻转 · 前").apply {
+            visibility = View.GONE
+            setOnClickListener { onFlipCameraClicked() }
+        }
+        dividerAfterCamera = makeDivider()
+        btnScreenAudio = makeActionText("应用声: 开").apply {
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#60A5FA"))
+            setOnClickListener { onToggleScreenAudioClicked() }
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg
+            elevation = dp(4).toFloat()
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(52)
+                marginEnd = dp(10)
+            }
+            addView(btnAudioRoute)
+            addView(dividerAfterAudio)
+            addView(btnFlipCamera)
+            addView(dividerAfterCamera)
+            addView(btnScreenAudio)
+        }
+    }
+
+    private var nativeConnected = false
+    private var nativeAudioRouteLabel = "扬声器"
+    private var nativeCameraActive = false
+    private var nativeCameraIsFront = true
+    private var nativeScreenShareActive = false
+    private var nativeScreenAudioAvailable = false
+    private var nativeScreenAudioEnabled = false
+
+    private fun pushNativeControlsStateToWeb() {
+        if (isFinishing || isDestroyed) return
+        val json = org.json.JSONObject().apply {
+            put("connected", nativeConnected)
+            put("audioRouteLabel", nativeAudioRouteLabel)
+            put("cameraActive", nativeCameraActive)
+            put("cameraIsFront", nativeCameraIsFront)
+            put("screenShareActive", nativeScreenShareActive)
+            put("screenAudioAvailable", nativeScreenAudioAvailable)
+            put("screenAudioEnabled", nativeScreenAudioEnabled)
+        }.toString()
+        val js = "window.dispatchEvent(new CustomEvent('pnm:native-controls-state', { detail: $json }));"
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun updateControlsPillVisibility() {
+        // Native floating overlay pill is hidden now that controls live in the web header bar.
+        nativeControlsPill.visibility = View.GONE
+    }
+
+    private fun onAudioRouteButtonClicked() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingBluetoothAction = { showAudioDevicePickerDialog() }
+            bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            return
+        }
+        showAudioDevicePickerDialog()
+    }
+
+    private fun showAudioDevicePickerDialog() {
+        if (isFinishing || isDestroyed) return
+        val devices = publisher.getAvailableAudioDevices()
+        if (devices.isEmpty()) {
+            Toast.makeText(this, "当前暂无可切换的音频设备", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = devices.map { it.label }.toTypedArray()
+        val checkedIndex = devices.indexOfFirst { it.selected }.coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("选择音频设备（蓝牙 / 手机）")
+            .setSingleChoiceItems(labels, checkedIndex) { dialog, which ->
+                val ok = publisher.selectAudioDevice(which)
+                if (ok) {
+                    val chosen = devices.getOrNull(which)
+                    if (chosen != null) {
+                        Toast.makeText(this, "已切换至：${chosen.label}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun onFlipCameraClicked() {
+        val next = publisher.switchCamera()
+        if (next != null) {
+            val label = if (next == CameraPosition.FRONT) "前置摄像头" else "后置摄像头"
+            Toast.makeText(this, "已切换为$label", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "切换摄像头失败，请确认摄像头已开启", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun onToggleScreenAudioClicked() {
+        val nextEnabled = !publisher.isScreenShareAudioEnabled()
+        lifecycleScope.launch {
+            publisher.setScreenShareAudioEnabled(nextEnabled)
+            Toast.makeText(
+                this@PlugNmeetMeetingActivity,
+                if (nextEnabled) "已开启共享应用声音" else "已静音共享应用声音",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebViewAndBridge() {
         if (options.debugWebView) {
@@ -236,6 +427,17 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+        }
+
+        // Apply safe-area padding for status bar, display cutout, navigation bar and IME (Android 15 Edge-to-Edge).
+        ViewCompat.setOnApplyWindowInsetsListener(container) { view, insets ->
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
         }
 
         webView = WebView(this).apply {
@@ -256,6 +458,8 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
             }
         }
 
+        nativeControlsPill = buildNativeControlsOverlay()
+
         val bridge = NativeBridge(applicationContext, webView, publisher).apply {
             onRequestPermissions = { perms, callback ->
                 ensureRuntimePermissions(perms, callback)
@@ -264,7 +468,22 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
                 launchScreenSharePrompt()
             }
             onSessionTeardown = {
-                // Keep foreground service running until Activity closes
+                mainHandler.post {
+                    nativeConnected = false
+                    nativeCameraActive = false
+                    nativeScreenShareActive = false
+                    nativeScreenAudioAvailable = false
+                    nativeScreenAudioEnabled = false
+                    nativeControlsPill.visibility = View.GONE
+                    pushNativeControlsStateToWeb()
+                }
+            }
+            onControlCommand = { cmd ->
+                when (cmd) {
+                    "SWITCH_AUDIO_ROUTE" -> onAudioRouteButtonClicked()
+                    "SWITCH_CAMERA" -> onFlipCameraClicked()
+                    "TOGGLE_SCREEN_AUDIO" -> onToggleScreenAudioClicked()
+                }
             }
             onCloseRequested = {
                 finishMeeting("user-left")
@@ -272,24 +491,88 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
             onErrorReported = { msg, ctx ->
                 PlugNmeetSDK.notifyError(msg, ctx)
             }
+            onDiagnosticLog = { tag, msg ->
+                PlugNmeetSDK.notifyLog(tag, msg)
+            }
         }
         nativeBridge = bridge
         webView.addJavascriptInterface(bridge, NativeBridge.JS_INTERFACE_NAME)
 
         publisher.setCallbacks(object : LiveKitPublisherManager.Callbacks {
+            override fun onConnected() {
+                mainHandler.post {
+                    nativeConnected = true
+                    updateControlsPillVisibility()
+                    pushNativeControlsStateToWeb()
+                }
+            }
+
+            override fun onAudioDevicesChanged(
+                devices: List<LiveKitPublisherManager.AudioDeviceOption>,
+                selected: LiveKitPublisherManager.AudioDeviceOption?
+            ) {
+                mainHandler.post {
+                    nativeAudioRouteLabel = selected?.shortLabel ?: "扬声器"
+                    if (devices.isNotEmpty()) {
+                        nativeConnected = true
+                    }
+                    updateControlsPillVisibility()
+                    pushNativeControlsStateToWeb()
+                }
+            }
+
+            override fun onCameraStateChanged(active: Boolean, position: CameraPosition) {
+                mainHandler.post {
+                    nativeCameraActive = active
+                    nativeCameraIsFront = (position == CameraPosition.FRONT)
+                    updateControlsPillVisibility()
+                    pushNativeControlsStateToWeb()
+                }
+            }
+
+            override fun onScreenShareStateChanged(
+                active: Boolean,
+                audioCaptureAvailable: Boolean,
+                audioEnabled: Boolean
+            ) {
+                mainHandler.post {
+                    nativeScreenShareActive = active
+                    nativeScreenAudioAvailable = active && audioCaptureAvailable
+                    nativeScreenAudioEnabled = active && audioCaptureAvailable && audioEnabled
+                    updateControlsPillVisibility()
+                    pushNativeControlsStateToWeb()
+                }
+            }
+
+            override fun onScreenShareResumeSuggested() {
+                mainHandler.post {
+                    if (isFinishing || isDestroyed || isClosing) return@post
+                    AlertDialog.Builder(this@PlugNmeetMeetingActivity)
+                        .setTitle("网络已恢复")
+                        .setMessage("检测到断网前您正在共享屏幕，是否立即继续共享？")
+                        .setNegativeButton("暂不共享", null)
+                        .setPositiveButton("继续共享") { _, _ ->
+                            launchScreenSharePrompt()
+                        }
+                        .show()
+                }
+            }
+
             override fun onLocalTrackUnpublished(source: Track.Source) {
-                if (source == Track.Source.SCREEN_SHARE && options.enableBackgroundKeepAlive) {
-                    PlugNmeetKeepAliveService.start(
-                        context = this@PlugNmeetMeetingActivity,
-                        title = options.notificationTitle,
-                        text = options.notificationText,
-                        withScreenProjection = false
+                if (source == Track.Source.SCREEN_SHARE) {
+                    nativeBridge?.sendTrackUnpublished(
+                        BridgeProtocol.KIND_VIDEO,
+                        BridgeProtocol.SOURCE_SCREENSHARE
                     )
                 }
             }
 
             override fun onError(error: Throwable) {
                 PlugNmeetSDK.notifyError(error.message ?: "LiveKit 异常", "LiveKitPublisher")
+            }
+
+            override fun onLog(message: String) {
+                PlugNmeetSDK.notifyLog("LiveKit", message)
             }
         })
 
@@ -382,7 +665,9 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
         }
 
         container.addView(webView)
+        container.addView(nativeControlsPill)
         setContentView(container)
+        ViewCompat.requestApplyInsets(container)
     }
 
     private fun setupBackNavigation() {
@@ -456,7 +741,21 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
     private fun launchScreenSharePrompt() {
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (manager == null) {
+            nativeBridge?.sendTrackUnpublished(
+                BridgeProtocol.KIND_VIDEO,
+                BridgeProtocol.SOURCE_SCREENSHARE
+            )
             nativeBridge?.sendError("当前设备不支持屏幕共享", "SCREENSHARE")
+            return
+        }
+        // On Android 10+, request RECORD_AUDIO once so AudioPlaybackCapture can share app audio too.
+        // Even if the user denies audio, screen video sharing still proceeds normally.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ensureRuntimePermissions(listOf(Manifest.permission.RECORD_AUDIO)) { _ ->
+                screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+            }
             return
         }
         screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
@@ -471,8 +770,7 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
         PlugNmeetKeepAliveService.start(
             context = this,
             title = options.notificationTitle,
-            text = options.notificationText,
-            withScreenProjection = false
+            text = options.notificationText
         )
     }
 
@@ -488,7 +786,7 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
         if (isClosing) return
         isClosing = true
         PlugNmeetKeepAliveService.stop(this)
-        publisher.release()
+        publisher.release(preserveResumeHint = false)
         PlugNmeetSDK.notifyClosed(reason)
         finish()
     }

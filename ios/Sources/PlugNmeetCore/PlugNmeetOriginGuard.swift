@@ -78,4 +78,27 @@ public enum PlugNmeetOriginGuard {
         }
         return json
     }
+
+    /// Strip trailing slashes and accidental `/rtc` suffix before passing to LiveKit SDK.
+    public static func normalizeLiveKitUrl(_ rawUrl: String) -> String {
+        var cleaned = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
+        if cleaned.lowercased().hasSuffix("/rtc") {
+            cleaned.removeLast(4)
+            while cleaned.hasSuffix("/") {
+                cleaned.removeLast()
+            }
+        }
+        return cleaned
+    }
+
+    /// Strip query string / tokens so URLs can be logged safely.
+    public static func redactUrlForLog(_ rawUrl: String) -> String {
+        if let idx = rawUrl.firstIndex(of: "?") {
+            return String(rawUrl[..<idx])
+        }
+        return rawUrl
+    }
 }

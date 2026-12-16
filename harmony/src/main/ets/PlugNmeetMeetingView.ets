@@ -1,4 +1,5 @@
 import { abilityAccessCtrl, common, Permissions, Want } from '@kit.AbilityKit';
+import { window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { PlugNmeetCallbacks, PlugNmeetOptions } from './PlugNmeetOptions';
@@ -39,7 +40,11 @@ export struct PlugNmeetMeetingView {
   controller: PlugNmeetController = new PlugNmeetController();
 
   @State private validJoinUrl: string = '';
+  @State private topSafeAreaVp: number = 0;
+  @State private bottomSafeAreaVp: number = 0;
   private webController: webview.WebviewController = new webview.WebviewController();
+  private activeWindow: window.Window | null = null;
+  private avoidAreaListener: ((data: window.AvoidAreaOptions) => void) | null = null;
   private allowedOrigins: Set<string> = new Set<string>();
   private explicitAllowList: boolean = false;
   private hasCompletedInitialLoad: boolean = false;
@@ -82,10 +87,24 @@ export struct PlugNmeetMeetingView {
     // Pre-request camera & microphone permissions so WebRTC joins without friction
     void this.requestHardwarePermissions(['ohos.permission.CAMERA', 'ohos.permission.MICROPHONE']);
 
+    if (this.options.respectSafeArea !== false) {
+      void this.initSafeAreaInsets(ctx);
+    }
+
+    this.callbacks.onMeetingLog?.('View', `OPEN ${PlugNmeetOriginGuard.normalizeOrigin(trimmedUrl)}`);
     this.callbacks.onMeetingOpened?.(trimmedUrl);
   }
 
   aboutToDisappear(): void {
+    if (this.activeWindow !== null && this.avoidAreaListener !== null) {
+      try {
+        this.activeWindow.off('avoidAreaChange', this.avoidAreaListener);
+      } catch {
+        // Ignore
+      }
+      this.avoidAreaListener = null;
+      this.activeWindow = null;
+    }
     if (this.closeProbeTimerId !== -1) {
       clearTimeout(this.closeProbeTimerId);
       this.closeProbeTimerId = -1;
@@ -100,6 +119,29 @@ export struct PlugNmeetMeetingView {
     if (!this.isClosing) {
       this.isClosing = true;
       this.callbacks.onMeetingClosed?.('component-disappeared');
+    }
+  }
+
+  private async initSafeAreaInsets(ctx: common.UIAbilityContext): Promise<void> {
+    try {
+      const win = await window.getLastWindow(ctx);
+      this.activeWindow = win;
+      const sysArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const navArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      this.topSafeAreaVp = px2vp(sysArea.topRect.height);
+      this.bottomSafeAreaVp = px2vp(navArea.bottomRect.height);
+
+      const listener = (data: window.AvoidAreaOptions): void => {
+        if (data.type === window.AvoidAreaType.TYPE_SYSTEM) {
+          this.topSafeAreaVp = px2vp(data.area.topRect.height);
+        } else if (data.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
+          this.bottomSafeAreaVp = px2vp(data.area.bottomRect.height);
+        }
+      };
+      this.avoidAreaListener = listener;
+      win.on('avoidAreaChange', listener);
+    } catch {
+      // Non-immersive window or preview environment; safe to keep 0
     }
   }
 
@@ -338,5 +380,6 @@ export struct PlugNmeetMeetingView {
     .width('100%')
     .height('100%')
     .backgroundColor('#14161A')
+    .padding({ top: this.topSafeAreaVp, bottom: this.bottomSafeAreaVp })
   }
 }

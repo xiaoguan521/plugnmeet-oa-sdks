@@ -1,11 +1,14 @@
 #if canImport(UIKit) && canImport(WebKit)
 import AVFoundation
+import AVKit
 import Foundation
 import PlugNmeetCore
 import UIKit
 import WebKit
 
 /// Full-screen iOS meeting view controller combining WKWebView UI with native LiveKit publishing.
+/// Includes an unobtrusive floating native controls pill for Bluetooth/Speaker routing,
+/// front/back camera switching, and screen-share app audio toggle.
 public final class PlugNmeetMeetingViewController: UIViewController {
 
     private static let bridgeHandlerName = "pnmNativeBridge"
@@ -23,6 +26,14 @@ public final class PlugNmeetMeetingViewController: UIViewController {
     private var isClosing = false
     private var closeProbeInFlight = false
     private var previousIdleTimerDisabled = false
+
+    // Hidden AVRoutePickerView used to trigger the native iOS audio output sheet from web header controls
+    private let routePickerView = AVRoutePickerView()
+    private var nativeConnected = false
+    private var nativeCameraActive = false
+    private var nativeCameraIsFront = true
+    private var nativeScreenShareActive = false
+    private var nativeScreenAudioEnabled = false
 
     #if canImport(LiveKit)
     private var publisher: PlugNmeetLiveKitPublisher?
@@ -52,6 +63,14 @@ public final class PlugNmeetMeetingViewController: UIViewController {
 
         initAllowedOrigins()
         setupWebView()
+        setupNativeControlsPill()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioRouteChanged),
+            name: AVAudioSession.routeChangeNotification,
+            object: nil
+        )
 
         if options.keepScreenOn {
             previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
@@ -68,6 +87,7 @@ public final class PlugNmeetMeetingViewController: UIViewController {
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         let shouldRestoreIdle = options.keepScreenOn
         let restoreIdle = previousIdleTimerDisabled
         let wv = webView
@@ -135,6 +155,87 @@ public final class PlugNmeetMeetingViewController: UIViewController {
         ])
     }
 
+    private func setupNativeControlsPill() {
+        // Keep a 1x1 invisible AVRoutePickerView in the view hierarchy so JS header button
+        // can programmatically trigger the native iOS AirPods/Bluetooth/Speaker sheet.
+        routePickerView.translatesAutoresizingMaskIntoConstraints = false
+        routePickerView.alpha = 0.01
+        routePickerView.isUserInteractionEnabled = false
+        if #available(iOS 13.0, *) {
+            routePickerView.prioritizesVideoDevices = false
+        }
+        view.addSubview(routePickerView)
+        NSLayoutConstraint.activate([
+            routePickerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            routePickerView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            routePickerView.widthAnchor.constraint(equalToConstant: 1),
+            routePickerView.heightAnchor.constraint(equalToConstant: 1)
+        ])
+    }
+
+    private func triggerAudioRoutePicker() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            for subview in self.routePickerView.subviews {
+                if let button = subview as? UIButton {
+                    button.sendActions(for: .touchUpInside)
+                    return
+                }
+            }
+        }
+    }
+
+    private func pushNativeControlsStateToWeb() {
+        #if canImport(LiveKit)
+        let routeLabel = publisher?.currentAudioRouteShortLabel() ?? "扬声器"
+        #else
+        let routeLabel = "扬声器"
+        #endif
+        let payload: [String: Any] = [
+            "connected": nativeConnected,
+            "audioRouteLabel": routeLabel,
+            "cameraActive": nativeCameraActive,
+            "cameraIsFront": nativeCameraIsFront,
+            "screenShareActive": nativeScreenShareActive,
+            "screenAudioAvailable": true,
+            "screenAudioEnabled": nativeScreenAudioEnabled
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let js = "window.dispatchEvent(new CustomEvent('pnm:native-controls-state', { detail: \(json) }));"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    @objc private func handleAudioRouteChanged() {
+        DispatchQueue.main.async { [weak self] in
+            self?.pushNativeControlsStateToWeb()
+        }
+    }
+
+    @objc private func handleFlipCameraTapped() {
+        #if canImport(LiveKit)
+        guard let pub = publisher else { return }
+        Task {
+            do {
+                _ = try await pub.switchCamera()
+            } catch {
+                self.reportError(error.localizedDescription, context: "SwitchCamera")
+            }
+        }
+        #endif
+    }
+
+    @objc private func handleToggleScreenAudioTapped() {
+        #if canImport(LiveKit)
+        guard let pub = publisher else { return }
+        _ = pub.toggleScreenShareAppAudio()
+        #endif
+    }
+
     #if canImport(LiveKit)
     private func getOrCreatePublisher() -> PlugNmeetLiveKitPublisher {
         if let existing = publisher {
@@ -142,8 +243,32 @@ public final class PlugNmeetMeetingViewController: UIViewController {
         }
         let pub = PlugNmeetLiveKitPublisher(
             enableBackgroundAudio: options.enableBackgroundAudio,
-            useBroadcastScreenShare: options.useBroadcastScreenShare
+            useBroadcastScreenShare: options.useBroadcastScreenShare,
+            enableScreenShareAppAudio: options.enableScreenShareAppAudio
         )
+        pub.onConnected = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.nativeConnected = true
+                self.pushNativeControlsStateToWeb()
+            }
+        }
+        pub.onCameraStateChanged = { [weak self] active, isFront in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.nativeCameraActive = active
+                self.nativeCameraIsFront = isFront
+                self.pushNativeControlsStateToWeb()
+            }
+        }
+        pub.onScreenShareStateChanged = { [weak self] active, audioEnabled in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.nativeScreenShareActive = active
+                self.nativeScreenAudioEnabled = audioEnabled
+                self.pushNativeControlsStateToWeb()
+            }
+        }
         pub.onTrackPublished = { [weak self] kind, source in
             guard let self else { return }
             self.sendToWeb(PlugNmeetBridgeProtocol.encodeTrackState(published: true, userId: self.nativeUserId, kind: kind, source: source))
@@ -157,6 +282,9 @@ public final class PlugNmeetMeetingViewController: UIViewController {
         }
         pub.onError = { [weak self] msg, ctx in
             self?.reportError(msg, context: ctx)
+        }
+        pub.onLog = { [weak self] msg in
+            self?.reportLog(tag: "LiveKit", message: msg)
         }
         publisher = pub
         return pub
@@ -262,11 +390,24 @@ public final class PlugNmeetMeetingViewController: UIViewController {
         }
     }
 
+    private func reportLog(tag: String, message: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.delegate?.plugNmeetDidLog?(tag: tag, message: message)
+        }
+    }
+
     private func reportError(_ msg: String, context: String?) {
         DispatchQueue.main.async { [weak self] in
             self?.delegate?.plugNmeetDidFail?(message: msg, context: context)
         }
         sendToWeb(PlugNmeetBridgeProtocol.encodeNativeError(msg: msg, context: context))
+    }
+
+    private func sendTrackUnpublished(for source: String) {
+        let kind = (source == PlugNmeetBridgeProtocol.sourceMic)
+            ? PlugNmeetBridgeProtocol.kindAudio
+            : PlugNmeetBridgeProtocol.kindVideo
+        sendToWeb(PlugNmeetBridgeProtocol.encodeTrackState(published: false, userId: nativeUserId, kind: kind, source: source))
     }
 
     private func ensureMediaPermission(for mediaType: AVMediaType) async -> Bool {
@@ -285,7 +426,30 @@ public final class PlugNmeetMeetingViewController: UIViewController {
         }
     }
 
+    private func handleNativeControlCommand(_ rawJson: String) -> Bool {
+        guard let data = rawJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["type"] as? String) == "PNM_NATIVE_CONTROL",
+              let cmd = obj["cmd"] as? String else {
+            return false
+        }
+        switch cmd {
+        case "SWITCH_AUDIO_ROUTE":
+            triggerAudioRoutePicker()
+        case "SWITCH_CAMERA":
+            handleFlipCameraTapped()
+        case "TOGGLE_SCREEN_AUDIO":
+            handleToggleScreenAudioTapped()
+        default:
+            break
+        }
+        return true
+    }
+
     private func handleBridgeMessage(_ rawJson: String) {
+        if handleNativeControlCommand(rawJson) {
+            return
+        }
         guard let cmd = PlugNmeetBridgeProtocol.parseIncoming(rawJson) else { return }
 
         switch cmd {
@@ -299,6 +463,7 @@ public final class PlugNmeetMeetingViewController: UIViewController {
                 return
             }
             nativeUserId = userId
+            reportLog(tag: "Bridge", message: "INIT url=\(PlugNmeetOriginGuard.redactUrlForLog(livekitUrl)) user=\(userId)")
             #if canImport(LiveKit)
             let pub = getOrCreatePublisher()
             Task {
@@ -313,6 +478,7 @@ public final class PlugNmeetMeetingViewController: UIViewController {
             #endif
 
         case .publish(let source):
+            reportLog(tag: "Bridge", message: "PUBLISH request: \(source)")
             #if canImport(LiveKit)
             let pub = getOrCreatePublisher()
             Task {
@@ -320,6 +486,7 @@ public final class PlugNmeetMeetingViewController: UIViewController {
                     switch source {
                     case PlugNmeetBridgeProtocol.sourceMic:
                         guard await ensureMediaPermission(for: .audio) else {
+                            sendTrackUnpublished(for: source)
                             reportError("未授予麦克风权限，请在系统设置中开启", context: "Publishing MIC")
                             return
                         }
@@ -327,6 +494,7 @@ public final class PlugNmeetMeetingViewController: UIViewController {
 
                     case PlugNmeetBridgeProtocol.sourceWebcam:
                         guard await ensureMediaPermission(for: .video) else {
+                            sendTrackUnpublished(for: source)
                             reportError("未授予摄像头权限，请在系统设置中开启", context: "Publishing WEBCAM")
                             return
                         }
@@ -340,6 +508,7 @@ public final class PlugNmeetMeetingViewController: UIViewController {
                         break
                     }
                 } catch {
+                    sendTrackUnpublished(for: source)
                     reportError(error.localizedDescription, context: "Publishing \(source)")
                 }
             }
@@ -383,6 +552,13 @@ public final class PlugNmeetMeetingViewController: UIViewController {
             #endif
 
         case .teardown:
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.nativeConnected = false
+                self.nativeCameraActive = false
+                self.nativeScreenShareActive = false
+                self.pushNativeControlsStateToWeb()
+            }
             #if canImport(LiveKit)
             if let pub = publisher {
                 Task { await pub.disconnect() }

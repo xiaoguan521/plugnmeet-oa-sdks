@@ -16,6 +16,8 @@ export interface PlugNmeetOptions {
   openExternalLinks?: boolean;
   /** Enable ArkWeb remote DevTools debugging (default: false). */
   debugWebView?: boolean;
+  /** Automatically apply status bar & navigation indicator safe-area padding in full-screen immersive windows (default: true). */
+  respectSafeArea?: boolean;
 }
 
 /**
@@ -25,4 +27,5 @@ export interface PlugNmeetCallbacks {
   onMeetingOpened?: (joinUrl: string) => void;
   onMeetingClosed?: (reason: string) => void;
   onMeetingError?: (message: string, context?: string) => void;
+  onMeetingLog?: (tag: string, message: string) => void;
 }

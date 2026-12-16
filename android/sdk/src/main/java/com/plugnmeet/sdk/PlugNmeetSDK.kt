@@ -61,4 +61,8 @@ object PlugNmeetSDK {
     internal fun notifyError(message: String, context: String?) {
         listenerRef?.get()?.onMeetingError(message, context)
     }
+
+    internal fun notifyLog(tag: String, message: String) {
+        listenerRef?.get()?.onMeetingLog(tag, message)
+    }
 }

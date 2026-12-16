@@ -7,6 +7,7 @@ import UIKit
     @objc optional func plugNmeetDidOpen(joinUrl: String)
     @objc optional func plugNmeetDidClose(reason: String)
     @objc optional func plugNmeetDidFail(message: String, context: String?)
+    @objc optional func plugNmeetDidLog(tag: String, message: String)
 }
 
 /// Configuration options for presenting a PlugNmeet meeting view controller.
@@ -28,6 +29,8 @@ public final class PlugNmeetOptions: NSObject {
     /// Prefer ReplayKit Broadcast Extension (`LKSampleHandler`) for full-system iOS screen sharing (default: true).
     /// Requires the OA Xcode project to configure a Broadcast Upload Extension target + App Group.
     public var useBroadcastScreenShare: Bool = true
+    /// Capture system/app audio alongside ReplayKit screen sharing (default: false to avoid echoing meeting WebView audio).
+    public var enableScreenShareAppAudio: Bool = false
     /// Optional preferred Broadcast Upload Extension bundle identifier (used if host triggers RPSystemBroadcastPickerView).
     public var broadcastExtensionBundleId: String?
 
