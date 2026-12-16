@@ -1,0 +1,25 @@
+{
+  "name": "plugnmeet-electron-sdk",
+  "version": "1.1.0",
+  "description": "Zero-dependency Electron 22+ integration SDK for PlugNmeet web meetings (cross-platform screen/window picker, permissions, leave guard).",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "picker.js",
+    "picker.html",
+    "picker-preload.js",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  },
+  "peerDependencies": {
+    "electron": ">=17.0.0"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,25 @@
+.DS_Store
+Thumbs.db
+*.zip
+*.tar.gz
+
+# Electron / Node
+node_modules/
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/sdk/build/
+android/build/
+android/prebuilt/
+
+# iOS / SwiftPM
+ios/.build/
+ios/.swiftpm/
+ios/Package.resolved
+ios/DerivedData/
+
+# HarmonyOS
+harmony/.hvigor/
+harmony/build/
+harmony/oh_modules/

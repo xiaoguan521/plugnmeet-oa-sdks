@@ -1,0 +1,9 @@
+{
+  "name": "plugnmeet-harmony-sdk",
+  "version": "1.0.0",
+  "description": "HarmonyOS NEXT (API 12+) native ArkTS HAR SDK for PlugNmeet WebRTC meetings via ArkWeb.",
+  "main": "Index.ets",
+  "author": "PlugNmeet OA Integration",
+  "license": "MIT",
+  "dependencies": {}
+}
