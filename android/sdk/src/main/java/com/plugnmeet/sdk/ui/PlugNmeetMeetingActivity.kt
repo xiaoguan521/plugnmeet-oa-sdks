@@ -791,6 +791,14 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
         finish()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            webView.resumeTimers()
+        }
+    }
+
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         PlugNmeetKeepAliveService.stop(this)

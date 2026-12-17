@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -31,6 +32,7 @@ class PlugNmeetKeepAliveService : Service() {
 
         private const val EXTRA_TITLE = "extra_title"
         private const val EXTRA_TEXT = "extra_text"
+        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L // 6h safety cap
 
         @Volatile
         private var isRunning = false
@@ -124,13 +126,42 @@ class PlugNmeetKeepAliveService : Service() {
         }
     }
 
+    private var wakeLock: PowerManager.WakeLock? = null
+
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel(this)
     }
 
+    private fun acquireWakeLock() {
+        try {
+            val current = wakeLock
+            if (current != null && current.isHeld) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PlugNmeet::MeetingKeepAlive").apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+        } catch (_: Exception) {
+            // Ignore if OEM restricts wake locks
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let {
+                if (it.isHeld) it.release()
+            }
+        } catch (_: Exception) {
+            // Ignore
+        } finally {
+            wakeLock = null
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         isRunning = true
+        acquireWakeLock()
         val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty().ifEmpty { "视频会议进行中" }
         val text = intent?.getStringExtra(EXTRA_TEXT).orEmpty().ifEmpty { "点击返回会议界面" }
 
@@ -153,6 +184,7 @@ class PlugNmeetKeepAliveService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        releaseWakeLock()
         super.onDestroy()
     }
 
