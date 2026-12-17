@@ -28,9 +28,11 @@
 ```kotlin
 implementation(files("libs/sdk-release.aar"))
 implementation("io.livekit:livekit-android:2.27.0")
+implementation("androidx.core:core-ktx:1.13.1")
 implementation("androidx.appcompat:appcompat:1.7.0")
 implementation("androidx.activity:activity-ktx:1.9.3")
 implementation("androidx.webkit:webkit:1.11.0")
+implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 ```
 
 > 权限与组件（`PlugNmeetMeetingActivity`、`PlugNmeetKeepAliveService`、Android 14+ `foregroundServiceType`、ProGuard 混淆规则）均已内置在 SDK 的 `AndroidManifest.xml` 与 `consumer-rules.pro` 中，Gradle 会自动合并，OA 主工程无需重复配置。

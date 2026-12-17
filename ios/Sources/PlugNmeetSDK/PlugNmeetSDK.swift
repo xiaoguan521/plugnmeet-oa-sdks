@@ -1,6 +1,8 @@
 #if canImport(UIKit)
 import Foundation
+#if canImport(PlugNmeetCore)
 import PlugNmeetCore
+#endif
 import UIKit
 
 /// Main entry point for opening PlugNmeet Hybrid meetings in native iOS OA apps (Swift & Objective-C).

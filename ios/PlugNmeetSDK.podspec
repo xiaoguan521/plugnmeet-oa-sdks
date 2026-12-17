@@ -13,5 +13,5 @@ Pod::Spec.new do |s|
   s.source_files = 'Sources/PlugNmeetCore/**/*.swift', 'Sources/PlugNmeetSDK/**/*.swift'
   s.frameworks   = 'UIKit', 'WebKit', 'AVFoundation', 'ReplayKit'
 
-  s.dependency 'LiveKitClient', '~> 2.0'
+  s.dependency 'LiveKitClient', '>= 2.21.0', '< 3.0'
 end

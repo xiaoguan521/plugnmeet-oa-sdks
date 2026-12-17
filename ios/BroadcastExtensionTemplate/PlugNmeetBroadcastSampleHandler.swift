@@ -8,6 +8,9 @@
 // 3. 在主 App 的 Info.plist 中配置：
 //    - RTCScreenSharingExtension = <BroadcastExtension 的 Bundle ID>
 //    - RTCAppGroupIdentifier     = group.<你的主AppBundleID>
+//    同时必须在 BroadcastExtension 的 Info.plist 中也配置：
+//    - RTCAppGroupIdentifier     = group.<你的主AppBundleID>
+//    （若扩展 Bundle ID 非 .broadcast 后缀，扩展未配此项会导致投屏无画面）
 // 4. 在 BroadcastExtension 的依赖中引入 LiveKit（与主 App 同版本），将本文件内容覆盖 SampleHandler.swift 即可。
 // =============================================================================
 

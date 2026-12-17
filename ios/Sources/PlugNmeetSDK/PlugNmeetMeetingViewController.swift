@@ -2,7 +2,9 @@
 import AVFoundation
 import AVKit
 import Foundation
+#if canImport(PlugNmeetCore)
 import PlugNmeetCore
+#endif
 import UIKit
 import WebKit
 

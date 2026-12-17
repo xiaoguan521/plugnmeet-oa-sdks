@@ -2,7 +2,9 @@
 import AVFoundation
 import Foundation
 import LiveKit
+#if canImport(PlugNmeetCore)
 import PlugNmeetCore
+#endif
 
 /// Manages the native LiveKit Swift SDK publish-only twin connection for iOS Hybrid meetings.
 /// Supports autoSubscribe=false publish-only connect, front/back camera switching,
