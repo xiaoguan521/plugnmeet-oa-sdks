@@ -216,9 +216,9 @@ class NativeBridge(
         logDiag("TEARDOWN received")
         scope.launch {
             try {
-                publisher.release()
-            } finally {
                 onSessionTeardown?.invoke()
+            } finally {
+                publisher.release()
             }
         }
     }

@@ -16,7 +16,14 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.plugnmeet.sdk.PlugNmeetSDK
 import com.plugnmeet.sdk.ui.PlugNmeetMeetingActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 
 /**
  * Foreground service keeping audio alive in background and providing a compliant notification
@@ -40,6 +47,13 @@ class PlugNmeetKeepAliveService : Service() {
         private var lastTitle = "视频会议进行中"
         @Volatile
         private var lastText = "点击返回会议界面"
+        // Keep credentials in process memory only. Never include them in an Intent.
+        private val heartbeatSession = MutableStateFlow<HeartbeatSession?>(null)
+
+        internal fun setHeartbeat(session: HeartbeatSession?) {
+            session?.inheritRenewal(heartbeatSession.value)
+            heartbeatSession.value = session
+        }
 
         @JvmStatic
         fun ensureNotificationChannel(context: Context) {
@@ -121,16 +135,21 @@ class PlugNmeetKeepAliveService : Service() {
 
         @JvmStatic
         fun stop(context: Context) {
+            setHeartbeat(null)
             isRunning = false
             context.stopService(Intent(context, PlugNmeetKeepAliveService::class.java))
         }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private val heartbeatScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel(this)
+        heartbeatScope.launch {
+            NativeMeetingHeartbeat().follow(heartbeatSession) { PlugNmeetSDK.notifyLog("Heartbeat", it) }
+        }
     }
 
     private fun acquireWakeLock() {
@@ -184,6 +203,8 @@ class PlugNmeetKeepAliveService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        heartbeatScope.cancel()
+        setHeartbeat(null)
         releaseWakeLock()
         super.onDestroy()
     }

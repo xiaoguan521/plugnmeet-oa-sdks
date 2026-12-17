@@ -39,12 +39,14 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
 import com.plugnmeet.sdk.PlugNmeetOptions
 import com.plugnmeet.sdk.PlugNmeetOriginGuard
 import com.plugnmeet.sdk.PlugNmeetSDK
 import com.plugnmeet.sdk.bridge.BridgeProtocol
 import com.plugnmeet.sdk.bridge.NativeBridge
 import com.plugnmeet.sdk.service.LiveKitPublisherManager
+import com.plugnmeet.sdk.service.HeartbeatSession
 import com.plugnmeet.sdk.service.PlugNmeetKeepAliveService
 import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.Track
@@ -97,6 +99,7 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
     private var pendingWebPermissionRequest: PermissionRequest? = null
     private var pendingBluetoothAction: (() -> Unit)? = null
     private var isClosing = false
+    private var keepAliveStarted = false
     private var closeProbeInFlight = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -232,6 +235,7 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
             return
         }
         if (PlugNmeetOriginGuard.normalizeOrigin(nextUrl).isNotEmpty()) {
+            PlugNmeetKeepAliveService.setHeartbeat(null)
             joinUrl = nextUrl
             currentSessionKey = nextKey
             val norm = PlugNmeetOriginGuard.normalizeOrigin(nextUrl)
@@ -468,6 +472,7 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
                 launchScreenSharePrompt()
             }
             onSessionTeardown = {
+                stopMeetingKeepAlive()
                 mainHandler.post {
                     nativeConnected = false
                     nativeCameraActive = false
@@ -501,9 +506,39 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
         publisher.setCallbacks(object : LiveKitPublisherManager.Callbacks {
             override fun onConnected() {
                 mainHandler.post {
+                    val sid = publisher.connectedParticipantSid ?: return@post
+                    if (isFinishing || isDestroyed || isClosing) return@post
+                    if (options.enableBackgroundKeepAlive) {
+                        // A new room can reuse this Activity after a terminal TEARDOWN.
+                        if (!keepAliveStarted && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            startKeepAliveIfPermitted()
+                        }
+                        val page = webView.url.orEmpty()
+                        val session = if (PlugNmeetOriginGuard.isOriginAllowed(page, allowedOrigins)) {
+                            HeartbeatSession.fromPage(page, sid)
+                                ?: if (PlugNmeetOriginGuard.normalizeOrigin(page) == PlugNmeetOriginGuard.normalizeOrigin(joinUrl)) {
+                                    HeartbeatSession.fromPage(joinUrl, sid)
+                                } else null
+                        } else null
+                        if (session == null) {
+                            PlugNmeetSDK.notifyLog("Heartbeat", "No authenticated HTTPS meeting page")
+                        }
+                        PlugNmeetKeepAliveService.setHeartbeat(session)
+                    }
                     nativeConnected = true
                     updateControlsPillVisibility()
                     pushNativeControlsStateToWeb()
+                }
+            }
+
+            override fun onDisconnected(reason: String?) {
+                mainHandler.post {
+                    if (publisher.connectedParticipantSid != null || isDestroyed) return@post
+                    nativeConnected = false
+                    PlugNmeetKeepAliveService.setHeartbeat(null)
+                    if (reason in setOf("PARTICIPANT_REMOVED", "ROOM_DELETED", "ROOM_CLOSED", "DUPLICATE_IDENTITY")) {
+                        stopMeetingKeepAlive()
+                    }
                 }
             }
 
@@ -772,6 +807,12 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
             title = options.notificationTitle,
             text = options.notificationText
         )
+        keepAliveStarted = true
+    }
+
+    private fun stopMeetingKeepAlive() {
+        keepAliveStarted = false
+        PlugNmeetKeepAliveService.stop(this)
     }
 
     private fun openExternalBrowser(url: String) {
@@ -785,7 +826,7 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
     private fun finishMeeting(reason: String) {
         if (isClosing) return
         isClosing = true
-        PlugNmeetKeepAliveService.stop(this)
+        stopMeetingKeepAlive()
         publisher.release(preserveResumeHint = false)
         PlugNmeetSDK.notifyClosed(reason)
         finish()
@@ -793,6 +834,11 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!isClosing && !keepAliveStarted && publisher.connectedParticipantSid != null &&
+            options.enableBackgroundKeepAlive
+        ) {
+            startKeepAliveIfPermitted()
+        }
         if (::webView.isInitialized) {
             webView.onResume()
             webView.resumeTimers()
@@ -801,7 +847,7 @@ class PlugNmeetMeetingActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        PlugNmeetKeepAliveService.stop(this)
+        stopMeetingKeepAlive()
         nativeBridge?.destroy()
         nativeBridge = null
         publisher.destroy()

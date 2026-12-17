@@ -183,6 +183,9 @@ class LiveKitPublisherManager {
     }
 
     private var room: Room? = null
+    @Volatile
+    internal var connectedParticipantSid: String? = null
+        private set
     private var audioSwitchHandler: AudioSwitchHandler? = null
     private var audioChangeListener: ((List<AudioDevice>, AudioDevice?) -> Unit)? = null
     private var eventsJob: Job? = null
@@ -356,6 +359,7 @@ class LiveKitPublisherManager {
                 lkRoom.events.collect { event ->
                     when (event) {
                         is RoomEvent.Connected -> {
+                            connectedParticipantSid = lkRoom.localParticipant.sid.value
                             callbacks?.onLog("LK event: Connected")
                             callbacks?.onConnected()
                             notifyAudioDevicesSnapshot()
@@ -365,10 +369,13 @@ class LiveKitPublisherManager {
                             callbacks?.onLog("LK event: Reconnecting (keeping active tracks)")
                         }
                         is RoomEvent.Reconnected -> {
+                            connectedParticipantSid = lkRoom.localParticipant.sid.value
                             callbacks?.onLog("LK event: Reconnected")
+                            callbacks?.onConnected()
                             notifyAudioDevicesSnapshot()
                         }
                         is RoomEvent.Disconnected -> {
+                            connectedParticipantSid = null
                             val wasSharing = isScreenSharePublished() || screenAudioController.isRunning()
                             if (wasSharing) {
                                 shouldSuggestResumeScreenShare = true
@@ -847,6 +854,7 @@ class LiveKitPublisherManager {
     }
 
     private fun releaseInternal() {
+        connectedParticipantSid = null
         screenAudioController.stop()
         screenShareAudioAvailable = false
         screenShareAudioTrack = null
