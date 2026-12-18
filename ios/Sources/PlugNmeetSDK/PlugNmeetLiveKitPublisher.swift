@@ -9,9 +9,12 @@ import PlugNmeetCore
 /// Manages the native LiveKit Swift SDK publish-only twin connection for iOS Hybrid meetings.
 /// Supports autoSubscribe=false publish-only connect, front/back camera switching,
 /// ReplayKit screen sharing with application audio, and AVAudioSession Bluetooth/Speaker routing.
+@MainActor
 final class PlugNmeetLiveKitPublisher: RoomDelegate {
 
-    var onConnected: (() -> Void)?
+    var onConnected: ((_ participantSID: String) -> Void)?
+    var onReconnecting: (() -> Void)?
+    var onDisconnected: (() -> Void)?
     var onTrackPublished: ((_ kind: String, _ source: String) -> Void)?
     var onTrackUnpublished: ((_ kind: String, _ source: String) -> Void)?
     var onTrackMuted: ((_ source: String, _ muted: Bool) -> Void)?
@@ -25,6 +28,22 @@ final class PlugNmeetLiveKitPublisher: RoomDelegate {
     private var lastUrl: String = ""
     private var lastToken: String = ""
     private var lastE2eeKey: String?
+    private var connectionGeneration = UUID()
+
+    var connectedParticipantSID: String? {
+        guard let room, room.connectionState == .connected else { return nil }
+        return room.localParticipant.sid?.stringValue
+    }
+
+    private struct AudioSessionSnapshot {
+        let category: AVAudioSession.Category
+        let mode: AVAudioSession.Mode
+        let options: AVAudioSession.CategoryOptions
+        let automaticConfiguration: Bool
+        let automaticDeactivation: Bool
+        let appVolume: Float
+    }
+    private var audioSessionSnapshot: AudioSessionSnapshot?
 
     private let enableBackgroundAudio: Bool
     private let useBroadcastScreenShare: Bool
@@ -67,18 +86,23 @@ final class PlugNmeetLiveKitPublisher: RoomDelegate {
             throw NSError(domain: "PlugNmeetSDK", code: -1, userInfo: [NSLocalizedDescriptionKey: "媒体服务器地址或原生令牌为空"])
         }
 
+        connectTask?.cancel()
+        connectionGeneration = UUID()
+        let generation = connectionGeneration
         lastUrl = normalizedUrl
         lastToken = token
         lastE2eeKey = e2eeKey
 
         let task = Task<Void, Error> { [weak self] in
             guard let self else { return }
+            self.onReconnecting?()
             await self.disconnectInternal()
+            try Task.checkCancellation()
+            guard self.connectionGeneration == generation else { throw CancellationError() }
 
             // Keep AVAudioSession under PlugNmeetSDK control so LiveKit's automatic
             // audio session observer does not strip `.mixWithOthers` and silence
             // WKWebView's remote audio playback when the local microphone turns on.
-            AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = false
             self.configureAudioSession()
 
             let encryptionOptions: EncryptionOptions?
@@ -106,19 +130,27 @@ final class PlugNmeetLiveKitPublisher: RoomDelegate {
             self.onLog?("LK connect -> \(PlugNmeetOriginGuard.redactUrlForLog(normalizedUrl)) (e2ee=\(encryptionOptions != nil))")
 
             let lkRoom = Room(delegate: self, roomOptions: roomOptions)
+            self.room = lkRoom
             do {
                 try await lkRoom.connect(
                     url: normalizedUrl,
                     token: token,
                     connectOptions: connectOptions
                 )
-                self.room = lkRoom
+                try Task.checkCancellation()
+                guard self.connectionGeneration == generation, self.room === lkRoom else { throw CancellationError() }
                 self.onLog?("LK connected ok")
-                self.onConnected?()
+                self.notifyConnected(lkRoom)
             } catch {
+                if self.connectionGeneration == generation, self.room === lkRoom {
+                    self.room = nil
+                    self.restoreAudioSession()
+                    self.onDisconnected?()
+                }
                 await lkRoom.disconnect()
-                self.room = nil
-                self.onLog?("LK connect failed: \(error.localizedDescription)")
+                if !(error is CancellationError) {
+                    self.onLog?("LK connect failed")
+                }
                 throw error
             }
         }
@@ -246,21 +278,36 @@ final class PlugNmeetLiveKitPublisher: RoomDelegate {
     }
 
     private func disconnectInternal() async {
-        if let existing = room {
-            await existing.disconnect()
-        }
+        let existing = room
         room = nil
+        await existing?.disconnect()
     }
 
     func disconnect() async {
+        connectionGeneration = UUID()
+        let generation = connectionGeneration
         connectTask?.cancel()
         connectTask = nil
         lastToken = ""
+        lastUrl = ""
+        lastE2eeKey = nil
+        onDisconnected?()
         await disconnectInternal()
+        if connectionGeneration == generation { restoreAudioSession() }
     }
 
     private func configureAudioSession() {
+        guard enableBackgroundAudio else { return }
         let session = AVAudioSession.sharedInstance()
+        if audioSessionSnapshot == nil {
+            audioSessionSnapshot = AudioSessionSnapshot(
+                category: session.category, mode: session.mode, options: session.categoryOptions,
+                automaticConfiguration: AudioManager.shared.audioSession.isAutomaticConfigurationEnabled,
+                automaticDeactivation: AudioManager.shared.audioSession.isAutomaticDeactivationEnabled,
+                appVolume: AudioManager.shared.mixer.appVolume
+            )
+        }
+        AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = false
         do {
             try session.setCategory(
                 .playAndRecord,
@@ -273,48 +320,130 @@ final class PlugNmeetLiveKitPublisher: RoomDelegate {
         }
     }
 
+    private func restoreAudioSession() {
+        guard let snapshot = audioSessionSnapshot else { return }
+        audioSessionSnapshot = nil
+        let session = AVAudioSession.sharedInstance()
+        // A host that took manual control keeps ownership of its active session.
+        let stillManaged = !AudioManager.shared.audioSession.isAutomaticConfigurationEnabled &&
+            session.category == .playAndRecord && session.mode == .videoChat
+        do {
+            if stillManaged {
+                if snapshot.automaticConfiguration && snapshot.automaticDeactivation {
+                    try session.setActive(false, options: .notifyOthersOnDeactivation)
+                }
+                try session.setCategory(snapshot.category, mode: snapshot.mode, options: snapshot.options)
+            }
+        } catch {
+            onLog?("Audio session restoration could not complete")
+        }
+        if !AudioManager.shared.audioSession.isAutomaticConfigurationEnabled {
+            AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = snapshot.automaticConfiguration
+        }
+        AudioManager.shared.mixer.appVolume = snapshot.appVolume
+    }
+
+    private func notifyConnected(_ room: Room) {
+        guard self.room === room, room.connectionState == .connected,
+              let sid = room.localParticipant.sid?.stringValue else { return }
+        onConnected?(sid)
+    }
+
+    private func handleFinalDisconnect(_ room: Room) {
+        guard self.room === room else { return }
+        self.room = nil
+        connectionGeneration = UUID()
+        connectTask?.cancel()
+        connectTask = nil
+        lastToken = ""
+        lastE2eeKey = nil
+        restoreAudioSession()
+        onDisconnected?()
+        onLog?("LK connection ended")
+    }
+
     // MARK: - RoomDelegate
 
-    func room(_ room: Room, participant: LocalParticipant, didPublishTrack publication: LocalTrackPublication) {
-        switch publication.source {
-        case .microphone:
-            onTrackPublished?(PlugNmeetBridgeProtocol.kindAudio, PlugNmeetBridgeProtocol.sourceMic)
-        case .camera:
-            onCameraStateChanged?(true, isFrontCamera)
-            onTrackPublished?(PlugNmeetBridgeProtocol.kindVideo, PlugNmeetBridgeProtocol.sourceWebcam)
-        case .screenShareVideo:
-            onScreenShareStateChanged?(true, isScreenAudioEnabled)
-            onTrackPublished?(PlugNmeetBridgeProtocol.kindVideo, PlugNmeetBridgeProtocol.sourceScreenshare)
-        default:
-            break
+    nonisolated func room(_ room: Room, didUpdateConnectionState connectionState: ConnectionState, from oldConnectionState: ConnectionState) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            switch connectionState {
+            case .connected:
+                self.notifyConnected(room)
+            case .reconnecting:
+                self.onReconnecting?()
+            case .disconnected:
+                self.handleFinalDisconnect(room)
+            default:
+                break
+            }
         }
     }
 
-    func room(_ room: Room, participant: LocalParticipant, didUnpublishTrack publication: LocalTrackPublication) {
-        switch publication.source {
-        case .microphone:
-            onTrackUnpublished?(PlugNmeetBridgeProtocol.kindAudio, PlugNmeetBridgeProtocol.sourceMic)
-        case .camera:
-            onCameraStateChanged?(false, isFrontCamera)
-            onTrackUnpublished?(PlugNmeetBridgeProtocol.kindVideo, PlugNmeetBridgeProtocol.sourceWebcam)
-        case .screenShareVideo:
-            onScreenShareStateChanged?(false, false)
-            onTrackUnpublished?(PlugNmeetBridgeProtocol.kindVideo, PlugNmeetBridgeProtocol.sourceScreenshare)
-        default:
-            break
+    nonisolated func room(_ room: Room, didStartReconnectWithMode reconnectMode: ReconnectMode) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            self.onReconnecting?()
         }
     }
 
-    func room(_ room: Room, participant: Participant, trackPublication: TrackPublication, didUpdateIsMuted isMuted: Bool) {
-        guard participant is LocalParticipant else { return }
-        switch trackPublication.source {
-        case .microphone:
-            onTrackMuted?(PlugNmeetBridgeProtocol.sourceMic, isMuted)
-        case .camera:
-            onCameraStateChanged?(!isMuted, isFrontCamera)
-            onTrackMuted?(PlugNmeetBridgeProtocol.sourceWebcam, isMuted)
-        default:
-            break
+    nonisolated func room(_ room: Room, didCompleteReconnectWithMode reconnectMode: ReconnectMode) {
+        Task { @MainActor [weak self] in self?.notifyConnected(room) }
+    }
+
+    nonisolated func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {
+        Task { @MainActor [weak self] in self?.handleFinalDisconnect(room) }
+    }
+
+    nonisolated func room(_ room: Room, participant: LocalParticipant, didPublishTrack publication: LocalTrackPublication) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            switch publication.source {
+            case .microphone:
+                onTrackPublished?(PlugNmeetBridgeProtocol.kindAudio, PlugNmeetBridgeProtocol.sourceMic)
+            case .camera:
+                onCameraStateChanged?(true, isFrontCamera)
+                onTrackPublished?(PlugNmeetBridgeProtocol.kindVideo, PlugNmeetBridgeProtocol.sourceWebcam)
+            case .screenShareVideo:
+                onScreenShareStateChanged?(true, isScreenAudioEnabled)
+                onTrackPublished?(PlugNmeetBridgeProtocol.kindVideo, PlugNmeetBridgeProtocol.sourceScreenshare)
+            default:
+                break
+            }
+        }
+    }
+
+    nonisolated func room(_ room: Room, participant: LocalParticipant, didUnpublishTrack publication: LocalTrackPublication) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            switch publication.source {
+            case .microphone:
+                onTrackUnpublished?(PlugNmeetBridgeProtocol.kindAudio, PlugNmeetBridgeProtocol.sourceMic)
+            case .camera:
+                onCameraStateChanged?(false, isFrontCamera)
+                onTrackUnpublished?(PlugNmeetBridgeProtocol.kindVideo, PlugNmeetBridgeProtocol.sourceWebcam)
+            case .screenShareVideo:
+                onScreenShareStateChanged?(false, false)
+                onTrackUnpublished?(PlugNmeetBridgeProtocol.kindVideo, PlugNmeetBridgeProtocol.sourceScreenshare)
+            default:
+                break
+            }
+        }
+    }
+
+    nonisolated func room(_ room: Room, participant: Participant, trackPublication: TrackPublication, didUpdateIsMuted isMuted: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.room === room else { return }
+            guard participant is LocalParticipant else { return }
+            switch trackPublication.source {
+            case .microphone:
+                onTrackMuted?(PlugNmeetBridgeProtocol.sourceMic, isMuted)
+            case .camera:
+                onCameraStateChanged?(!isMuted, isFrontCamera)
+                onTrackMuted?(PlugNmeetBridgeProtocol.sourceWebcam, isMuted)
+            default:
+                break
+            }
         }
     }
 }

@@ -25,9 +25,15 @@ public final class PlugNmeetMeetingViewController: UIViewController {
     private var explicitAllowList = false
     private var hasCompletedInitialLoad = false
     private var nativeUserId: String = ""
+    private var nativeSessionActive = false
+    private var nativeSessionGeneration = UUID()
+    private var nativeHeartbeat: PlugNmeetNativeHeartbeat?
+    private var nativeTeardownTask: Task<Void, Never>?
+    private var nativeInitializationTask: Task<Void, Never>?
     private var isClosing = false
     private var closeProbeInFlight = false
     private var previousIdleTimerDisabled = false
+    private var meetingIdleTimerApplied = false
 
     // Hidden AVRoutePickerView used to trigger the native iOS audio output sheet from web header controls
     private let routePickerView = AVRoutePickerView()
@@ -66,6 +72,9 @@ public final class PlugNmeetMeetingViewController: UIViewController {
         initAllowedOrigins()
         setupWebView()
         setupNativeControlsPill()
+        nativeHeartbeat = PlugNmeetNativeHeartbeat { [weak self] message in
+            self?.reportLog(tag: "Heartbeat", message: message)
+        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -73,11 +82,14 @@ public final class PlugNmeetMeetingViewController: UIViewController {
             name: AVAudioSession.routeChangeNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMeetingDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
 
-        if options.keepScreenOn {
-            previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
-            UIApplication.shared.isIdleTimerDisabled = true
-        }
+        applyMeetingIdleTimer()
 
         if let url = URL(string: initialJoinUrl) {
             delegate?.plugNmeetDidOpen?(joinUrl: initialJoinUrl)
@@ -88,12 +100,23 @@ public final class PlugNmeetMeetingViewController: UIViewController {
         }
     }
 
+    public override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if !isClosing && (isBeingDismissed || isMovingFromParent || navigationController?.isBeingDismissed == true) {
+            isClosing = true
+            teardownNativeSession()
+            delegate?.plugNmeetDidClose?(reason: "host-dismissed")
+        }
+    }
+
     deinit {
         NotificationCenter.default.removeObserver(self)
-        let shouldRestoreIdle = options.keepScreenOn
+        let shouldRestoreIdle = meetingIdleTimerApplied
         let restoreIdle = previousIdleTimerDisabled
         let wv = webView
+        let heartbeat = nativeHeartbeat
         DispatchQueue.main.async {
+            heartbeat?.stop()
             if shouldRestoreIdle {
                 UIApplication.shared.isIdleTimerDisabled = restoreIdle
             }
@@ -104,8 +127,12 @@ public final class PlugNmeetMeetingViewController: UIViewController {
             }
         }
         #if canImport(LiveKit)
+        let pendingTeardown = nativeTeardownTask
         if let pub = publisher {
-            Task { await pub.disconnect() }
+            Task {
+                await pendingTeardown?.value
+                await pub.disconnect()
+            }
         }
         #endif
     }
@@ -248,42 +275,54 @@ public final class PlugNmeetMeetingViewController: UIViewController {
             useBroadcastScreenShare: options.useBroadcastScreenShare,
             enableScreenShareAppAudio: options.enableScreenShareAppAudio
         )
-        pub.onConnected = { [weak self] in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.nativeConnected = true
-                self.pushNativeControlsStateToWeb()
-            }
+        pub.onConnected = { [weak self, weak pub] sid in
+            guard let self, let pub, self.publisher === pub, self.nativeSessionActive,
+                  !self.isClosing, pub.connectedParticipantSID == sid else { return }
+            self.nativeConnected = true
+            self.startNativeHeartbeat(participantSID: sid)
+            self.pushNativeControlsStateToWeb()
         }
-        pub.onCameraStateChanged = { [weak self] active, isFront in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.nativeCameraActive = active
-                self.nativeCameraIsFront = isFront
-                self.pushNativeControlsStateToWeb()
-            }
+        pub.onReconnecting = { [weak self, weak pub] in
+            guard let self, let pub, self.publisher === pub else { return }
+            self.nativeHeartbeat?.pause()
         }
-        pub.onScreenShareStateChanged = { [weak self] active, audioEnabled in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.nativeScreenShareActive = active
-                self.nativeScreenAudioEnabled = audioEnabled
-                self.pushNativeControlsStateToWeb()
-            }
+        pub.onDisconnected = { [weak self, weak pub] in
+            guard let self, let pub, self.publisher === pub else { return }
+            self.nativeHeartbeat?.stop()
+            self.restoreMeetingIdleTimer()
+            self.nativeSessionActive = false
+            self.nativeConnected = false
+            self.nativeCameraActive = false
+            self.nativeScreenShareActive = false
+            self.pushNativeControlsStateToWeb()
         }
-        pub.onTrackPublished = { [weak self] kind, source in
-            guard let self else { return }
+        pub.onCameraStateChanged = { [weak self, weak pub] active, isFront in
+            guard let self, let pub, self.publisher === pub, self.nativeSessionActive else { return }
+            self.nativeCameraActive = active
+            self.nativeCameraIsFront = isFront
+            self.pushNativeControlsStateToWeb()
+        }
+        pub.onScreenShareStateChanged = { [weak self, weak pub] active, audioEnabled in
+            guard let self, let pub, self.publisher === pub, self.nativeSessionActive else { return }
+            self.nativeScreenShareActive = active
+            self.nativeScreenAudioEnabled = audioEnabled
+            self.pushNativeControlsStateToWeb()
+        }
+        pub.onTrackPublished = { [weak self, weak pub] kind, source in
+            guard let self, let pub, self.publisher === pub, self.nativeSessionActive else { return }
             self.sendToWeb(PlugNmeetBridgeProtocol.encodeTrackState(published: true, userId: self.nativeUserId, kind: kind, source: source))
         }
-        pub.onTrackUnpublished = { [weak self] kind, source in
-            guard let self else { return }
+        pub.onTrackUnpublished = { [weak self, weak pub] kind, source in
+            guard let self, let pub, self.publisher === pub, self.nativeSessionActive else { return }
             self.sendToWeb(PlugNmeetBridgeProtocol.encodeTrackState(published: false, userId: self.nativeUserId, kind: kind, source: source))
         }
-        pub.onTrackMuted = { [weak self] source, muted in
-            self?.sendToWeb(PlugNmeetBridgeProtocol.encodeMediaMuted(source: source, muted: muted))
+        pub.onTrackMuted = { [weak self, weak pub] source, muted in
+            guard let self, let pub, self.publisher === pub, self.nativeSessionActive else { return }
+            self.sendToWeb(PlugNmeetBridgeProtocol.encodeMediaMuted(source: source, muted: muted))
         }
-        pub.onError = { [weak self] msg, ctx in
-            self?.reportError(msg, context: ctx)
+        pub.onError = { [weak self, weak pub] msg, ctx in
+            guard let self, let pub, self.publisher === pub, !self.isClosing else { return }
+            self.reportError(msg, context: ctx)
         }
         pub.onLog = { [weak self] msg in
             self?.reportLog(tag: "LiveKit", message: msg)
@@ -292,6 +331,88 @@ public final class PlugNmeetMeetingViewController: UIViewController {
         return pub
     }
     #endif
+
+    private func applyMeetingIdleTimer() {
+        guard options.keepScreenOn, !meetingIdleTimerApplied else { return }
+        previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+        meetingIdleTimerApplied = true
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    private func restoreMeetingIdleTimer() {
+        guard meetingIdleTimerApplied else { return }
+        meetingIdleTimerApplied = false
+        UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+    }
+
+    private func teardownNativeSession() {
+        nativeSessionGeneration = UUID()
+        nativeSessionActive = false
+        nativeInitializationTask?.cancel()
+        nativeInitializationTask = nil
+        nativeHeartbeat?.stop()
+        restoreMeetingIdleTimer()
+        nativeConnected = false
+        nativeCameraActive = false
+        nativeScreenShareActive = false
+        nativeScreenAudioEnabled = false
+        #if canImport(LiveKit)
+        if let pub = publisher {
+            publisher = nil
+            let previous = nativeTeardownTask
+            nativeTeardownTask = Task {
+                await previous?.value
+                await pub.disconnect()
+            }
+        }
+        #endif
+    }
+
+    private func startNativeHeartbeat(participantSID: String) {
+        guard nativeSessionActive, !isClosing, let page = webView.url?.absoluteString,
+              PlugNmeetOriginGuard.isOriginAllowed(page, allowedOrigins: allowedOrigins) else {
+            nativeHeartbeat?.stop()
+            return
+        }
+        let direct = PlugNmeetHeartbeatSession(pageURL: page, participantSID: participantSID, allowedOrigins: allowedOrigins)
+        let fallback = PlugNmeetOriginGuard.normalizeOrigin(page) == PlugNmeetOriginGuard.normalizeOrigin(initialJoinUrl)
+            ? PlugNmeetHeartbeatSession(pageURL: initialJoinUrl, participantSID: participantSID, allowedOrigins: allowedOrigins) : nil
+        guard let session = direct ?? fallback else {
+            nativeHeartbeat?.stop()
+            reportLog(tag: "Heartbeat", message: "No authenticated HTTPS meeting page")
+            return
+        }
+        nativeHeartbeat?.start(session)
+    }
+
+    #if canImport(LiveKit)
+    private func runPublisherAction(context: String, operation: @escaping @MainActor (PlugNmeetLiveKitPublisher) async throws -> Void) {
+        let generation = nativeSessionGeneration
+        let initialization = nativeInitializationTask
+        Task { [weak self] in
+            await initialization?.value
+            guard let self, !self.isClosing, self.nativeSessionActive,
+                  self.nativeSessionGeneration == generation, let pub = self.publisher else { return }
+            do {
+                try await operation(pub)
+            } catch is CancellationError {
+                // Leave and replacement INIT retain their original reason.
+            } catch {
+                if self.nativeSessionGeneration == generation, self.nativeSessionActive, !self.isClosing {
+                    self.reportError(error.localizedDescription, context: context)
+                }
+            }
+        }
+    }
+    #endif
+
+    @objc private func handleMeetingDidBecomeActive() {
+        #if canImport(LiveKit)
+        if let sid = publisher?.connectedParticipantSID {
+            startNativeHeartbeat(participantSID: sid)
+        }
+        #endif
+    }
 
     /// Programmatically request a graceful close (triggers the in-meeting Leave/End modal first).
     @objc public func requestGracefulClose() {
@@ -355,15 +476,7 @@ public final class PlugNmeetMeetingViewController: UIViewController {
     private func dismissMeeting(reason: String) {
         guard !isClosing else { return }
         isClosing = true
-        if options.keepScreenOn {
-            UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
-        }
-        #if canImport(LiveKit)
-        if let pub = publisher {
-            publisher = nil
-            Task { await pub.disconnect() }
-        }
-        #endif
+        teardownNativeSession()
         cleanupWebView()
         let finishNotify: () -> Void = { [weak self] in
             self?.delegate?.plugNmeetDidClose?(reason: reason)
@@ -460,19 +573,34 @@ public final class PlugNmeetMeetingViewController: UIViewController {
             sendToWeb(PlugNmeetBridgeProtocol.encodeHeartbeatPong(tsMs: nowMs))
 
         case .initialize(let livekitUrl, let token, let userId, let e2eeEnabled, let e2eeKey):
+            guard !isClosing else { return }
             guard !livekitUrl.isEmpty, !token.isEmpty else {
                 reportError("缺少媒体服务器地址或令牌", context: PlugNmeetBridgeProtocol.actionInitialize)
                 return
             }
             nativeUserId = userId
+            nativeHeartbeat?.pause()
+            nativeSessionGeneration = UUID()
+            let generation = nativeSessionGeneration
+            nativeSessionActive = true
+            applyMeetingIdleTimer()
             reportLog(tag: "Bridge", message: "INIT url=\(PlugNmeetOriginGuard.redactUrlForLog(livekitUrl)) user=\(userId)")
             #if canImport(LiveKit)
-            let pub = getOrCreatePublisher()
-            Task {
+            let pendingTeardown = nativeTeardownTask
+            nativeInitializationTask?.cancel()
+            nativeInitializationTask = Task { [weak self] in
+                await pendingTeardown?.value
+                guard let self, !self.isClosing, self.nativeSessionActive,
+                      self.nativeSessionGeneration == generation else { return }
+                let pub = self.getOrCreatePublisher()
                 do {
                     try await pub.connect(url: livekitUrl, token: token, e2eeKey: e2eeEnabled ? e2eeKey : nil)
+                } catch is CancellationError {
+                    // A terminal teardown or a replacement INIT owns the UI reason.
                 } catch {
-                    reportError(error.localizedDescription, context: "LiveKit connection")
+                    if self.nativeSessionGeneration == generation, !self.isClosing {
+                        self.reportError(error.localizedDescription, context: "LiveKit connection")
+                    }
                 }
             }
             #else
@@ -482,90 +610,64 @@ public final class PlugNmeetMeetingViewController: UIViewController {
         case .publish(let source):
             reportLog(tag: "Bridge", message: "PUBLISH request: \(source)")
             #if canImport(LiveKit)
-            let pub = getOrCreatePublisher()
-            Task {
-                do {
-                    switch source {
-                    case PlugNmeetBridgeProtocol.sourceMic:
-                        guard await ensureMediaPermission(for: .audio) else {
-                            sendTrackUnpublished(for: source)
-                            reportError("未授予麦克风权限，请在系统设置中开启", context: "Publishing MIC")
-                            return
-                        }
-                        try await pub.enableMic()
-
-                    case PlugNmeetBridgeProtocol.sourceWebcam:
-                        guard await ensureMediaPermission(for: .video) else {
-                            sendTrackUnpublished(for: source)
-                            reportError("未授予摄像头权限，请在系统设置中开启", context: "Publishing WEBCAM")
-                            return
-                        }
-                        try await pub.enableWebcam()
-
-                    case PlugNmeetBridgeProtocol.sourceScreenshare:
-                        // LiveKit Swift 2.x with useBroadcastExtension: true presents the system ReplayKit broadcast picker automatically.
-                        try await pub.enableScreenShare()
-
-                    default:
-                        break
+            let generation = nativeSessionGeneration
+            runPublisherAction(context: "Publishing \(source)") { [weak self] pub in
+                guard let self else { return }
+                if source == PlugNmeetBridgeProtocol.sourceMic || source == PlugNmeetBridgeProtocol.sourceWebcam {
+                    let mediaType: AVMediaType = source == PlugNmeetBridgeProtocol.sourceMic ? .audio : .video
+                    let granted = await self.ensureMediaPermission(for: mediaType)
+                    guard !self.isClosing, self.nativeSessionActive,
+                          self.nativeSessionGeneration == generation, self.publisher === pub else { return }
+                    guard granted else {
+                        self.sendTrackUnpublished(for: source)
+                        self.reportError(mediaType == .audio ? "未授予麦克风权限，请在系统设置中开启" : "未授予摄像头权限，请在系统设置中开启",
+                                         context: "Publishing \(source)")
+                        return
                     }
-                } catch {
-                    sendTrackUnpublished(for: source)
-                    reportError(error.localizedDescription, context: "Publishing \(source)")
+                }
+                switch source {
+                case PlugNmeetBridgeProtocol.sourceMic:
+                    try await pub.enableMic()
+                case PlugNmeetBridgeProtocol.sourceWebcam:
+                    try await pub.enableWebcam()
+                case PlugNmeetBridgeProtocol.sourceScreenshare:
+                    try await pub.enableScreenShare()
+                default:
+                    break
                 }
             }
             #endif
 
         case .unpublish(let source):
             #if canImport(LiveKit)
-            guard let pub = publisher else { return }
-            Task {
-                do {
-                    switch source {
-                    case PlugNmeetBridgeProtocol.sourceMic:
-                        try await pub.disableMic()
-                    case PlugNmeetBridgeProtocol.sourceWebcam:
-                        try await pub.disableWebcam()
-                    case PlugNmeetBridgeProtocol.sourceScreenshare:
-                        try await pub.disableScreenShare()
-                    default:
-                        break
-                    }
-                } catch {
-                    reportError(error.localizedDescription, context: "Unpublishing \(source)")
+            runPublisherAction(context: "Unpublishing \(source)") { pub in
+                switch source {
+                case PlugNmeetBridgeProtocol.sourceMic:
+                    try await pub.disableMic()
+                case PlugNmeetBridgeProtocol.sourceWebcam:
+                    try await pub.disableWebcam()
+                case PlugNmeetBridgeProtocol.sourceScreenshare:
+                    try await pub.disableScreenShare()
+                default:
+                    break
                 }
             }
             #endif
 
         case .mute(let source, let muted):
             #if canImport(LiveKit)
-            guard let pub = publisher else { return }
-            Task {
-                do {
-                    if source == PlugNmeetBridgeProtocol.sourceMic {
-                        try await pub.setMicMuted(muted)
-                    } else if source == PlugNmeetBridgeProtocol.sourceWebcam {
-                        try await pub.setWebcamMuted(muted)
-                    }
-                } catch {
-                    reportError(error.localizedDescription, context: "Mute \(source)")
+            runPublisherAction(context: "Mute \(source)") { pub in
+                if source == PlugNmeetBridgeProtocol.sourceMic {
+                    try await pub.setMicMuted(muted)
+                } else if source == PlugNmeetBridgeProtocol.sourceWebcam {
+                    try await pub.setWebcamMuted(muted)
                 }
             }
             #endif
 
         case .teardown:
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.nativeConnected = false
-                self.nativeCameraActive = false
-                self.nativeScreenShareActive = false
-                self.pushNativeControlsStateToWeb()
-            }
-            #if canImport(LiveKit)
-            if let pub = publisher {
-                Task { await pub.disconnect() }
-            }
-            #endif
+            teardownNativeSession()
+            pushNativeControlsStateToWeb()
         }
     }
 }

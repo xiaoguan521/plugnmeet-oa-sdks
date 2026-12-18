@@ -96,3 +96,26 @@ options.enableBackgroundAudio = YES;
 ## 五、OA 后端令牌配置
 
 OA 后端调用 `POST /ext/oa/meeting/create`（或 `getJoinToken`）为 iOS 端签发令牌时，传 `"client_type": "HYBRID_WEB"`（或 `1`）即可启用原生推流模式；不传则自动兼容降级为标准 Web 模式。
+
+---
+
+## 六、原生会话心跳与锁屏验证
+
+原生 LiveKit 连接成功后，SDK 向会议页同源的 `POST /api/nativeHeartbeat` 发送 HTTPS 心跳。成功后间隔 15 秒再次发送，约每 3 分钟请求令牌续期。请求使用会议 JWT 和当前原生参与者 SID，凭据只保存在内存。此流程独立于 WKWebView 的 JavaScript 计时器和桥接 PONG。
+
+请先部署支持该接口的会议服务端，使用允许来源中带 `access_token` 的 HTTPS 入会地址，并签发 `HYBRID_WEB` 令牌。代理需保留 `Authorization`、`X-Pnm-Participant-Sid`、`X-Pnm-Renew` 请求头，以及 `X-Pnm-Token` 响应头。不要记录这些头的值或完整入会链接。
+
+接口返回 204 后 SDK 才认定本次心跳成功。网络故障、408、429 和 5xx 会限速重试。鉴权拒绝、会话失效、HTTP 跳转及旧服务端返回的 HTML 会停止本轮心跳。请求不会跟随重定向。日志通过 `plugNmeetDidLog(tag:message:)` 输出，首次成功及故障恢复时可看到 `Heartbeat` 和 `Native heartbeat acknowledged`，正常的每次续期不重复输出日志。
+
+原生重连期间取消当前请求，连接恢复后使用当前 SID，并在同一次入会内沿用已续期令牌。终止性断开、`TEARDOWN`、主动离会、宿主关闭页面和控制器销毁时停止请求并清除凭据，同时恢复 SDK 管理的屏幕常亮状态。新会议会等待旧连接清理完成，媒体操作会等待原生初始化完成。取消或旧连接事件不会覆盖 Web 页面已经显示的真实离会原因。
+
+默认 `enableBackgroundAudio = true` 时，SDK 管理会议的音频会话并在结束时尝试恢复进入会议前的设置。OA 宿主如果手动管理音频会话，可将此项设为 `false`，并负责协调后台音频能力及其自身的其他音频业务。
+
+原生心跳不能为已挂起或已终止的 App 获取后台执行时间。宿主仍需正确配置后台音频，并在真实会议中收发音频。请分别测试亮屏切后台和连续锁屏至少 10 分钟，由另一独立参会端确认共享音频连续、名单正确。另测静音、切换音源、来电打断、网络恢复和主持人移除，确认退出后不再发送请求，ReplayKit 与音频会话完成清理。
+
+本地核心测试可执行以下命令，其中 10 分钟续期使用模拟时钟。
+
+```sh
+cd plugnmeet-oa-sdks/ios
+swift test
+```
